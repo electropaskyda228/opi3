@@ -1,0 +1,870 @@
+import org.ajoberstar.grgit.Grgit
+
+import javax.xml.XMLConstants
+import javax.xml.transform.stream.StreamSource
+import javax.xml.validation.SchemaFactory
+import java.security.MessageDigest
+
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'org.springframework.boot' version "${springBootVersion}"
+    id 'io.spring.dependency-management' version '1.1.0'
+    id 'application'
+    id 'org.hidetake.ssh' version '2.11.2'
+    id 'org.ajoberstar.grgit' version '4.1.1'
+}
+
+// репозитории для билда
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+// зависимости
+dependencies {
+    implementation "org.springframework.boot:spring-boot-starter-web:${springBootVersion}"
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation "org.springframework.boot:spring-boot-starter-data-jpa:${springBootVersion}"
+    implementation "com.zaxxer:HikariCP:${hikariVersion}"
+    implementation "org.postgresql:postgresql:${postgresqlVersion}"
+    testImplementation "org.springframework.boot:spring-boot-starter-test:${springBootVersion}"
+}
+
+// настраивание конфигурации для подключения к удаленным серверам
+remotes {
+    server {
+        host = deployHost
+        port = deployPort.toInteger()
+        user = deployUser
+        password = deployPassword
+
+        knownHosts = allowAnyHosts
+    }
+}
+
+// порочная инфа
+group = 'com.electropaskyda'
+version = project.findProperty('projectVersion') ?: '1.0.0'
+description = 'web5'
+java {
+    sourceCompatibility = JavaVersion.VERSION_17    // для компиляции
+    targetCompatibility = JavaVersion.VERSION_17    // версия байткода на выходе
+}
+
+
+bootJar {
+    manifest {
+        attributes(
+                'Implementation-Version': project.version,
+                'Created-By': "Gradle ${gradle.gradleVersion}",
+                'Build-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
+        )
+    }
+    archiveFileName = "${project.name}-${project.version}.jar"
+}
+
+task compile(type: JavaCompile) {
+    description = 'Компиляция исходных кодов проекта'
+    source = file(srcDir)               // Указывает исходные файлы
+    destinationDirectory = file(classesDir) // Выходная папка для .class-файлов
+    classpath = sourceSets.main.compileClasspath // Classpath для компиляции
+}
+
+tasks.named('resolveMainClassName') {
+    dependsOn compile
+}
+
+jar {
+    enabled = false
+}
+
+build {
+    dependsOn compile, bootJar
+    description = 'Компиляция и упаковка в исполняемый jar-архив'
+    doLast {
+        println "Сборка завершена. Jar-файл создан в ${libsDir}"
+    }
+}
+
+clean {
+    description = 'Удаление скомпилированных классов и временных файлов'
+    delete
+}
+
+test {
+    useJUnitPlatform()
+    testLogging {
+        events "passed", "skipped", "failed"
+    }
+    reports {
+        junitXml.required = true
+        junitXml.outputLocation = layout.buildDirectory.dir("test-results")
+    }
+    afterSuite { desc, result ->
+        if (desc.parent == null) { // Корневая suite (все тесты)
+            def flagFile = file("${buildDir}/${testFlag}")
+            flagFile.text = result.resultType.toString()
+        }
+    }
+}
+
+tasks.named('compileTestJava') {
+    dependsOn compile
+}
+
+tasks.register('createDoc', Javadoc) {
+    group = 'Documentation'
+    description = 'Генерирует Javadoc'
+
+    source = sourceSets.main.allJava    // исходные файлы для документации
+    destinationDir = file("${buildDir}/docs/javadoc")   // путь к докуентации
+    classpath = sourceSets.main.compileClasspath
+
+    options.encoding = 'UTF-8'
+}
+
+tasks.register('packageJavaDoc', Zip) {
+    dependsOn createDoc
+    description = 'Упаковывает документацию в zip'
+    archiveFileName = "${project.name}-javadoc-${projectVersion}.zip"
+    destinationDirectory = file("${buildDir}/dist")
+    from "${buildDir}/docs/javadoc"
+}
+
+tasks.register('generateChecksums') {
+    group = 'Documentation'
+    description = 'Добавляет MD5/SHA-1 файлов проекта в MANIFEST.MF'
+
+    doLast {
+        def manifestFile = file("${buildDir}/tmp/jar/MANIFEST.MF")  // создает путь к манифесту
+        manifestFile.parentFile.mkdirs()    // создает все родительские папки манифеста
+
+        // читаем существующий манифест если есть
+        def manifestContent = new StringBuilder()
+        if (manifestFile.exists()) {
+            manifestContent << manifestFile.text
+            manifestContent << "\n"
+        } else {
+            manifestContent << "Manifest-Version: 1.0\n"
+        }
+
+        def filesToHash = fileTree(dir: projectDir, includes: ['**/*.java', '**/*.properties']) // создает список файлов для хэширования
+        def md5Digest = MessageDigest.getInstance("MD5")    // экземпляр расчета MD5
+        def sha1Digest = MessageDigest.getInstance("SHA-1") // экземпляр расчета SHA-1
+
+        def checksums = [:] // пустой map для хранения хэшей
+        filesToHash.each { file ->
+            md5Digest.reset()   // сброс digest перед обработкой нового файла
+            sha1Digest.reset()
+
+            file.withInputStream { stream ->
+                def buffer = new byte[8192]
+                int bytesRead
+                while ((bytesRead = stream.read(buffer)) > 0) {  // Исправлено: > 0 вместо != -1
+                    md5Digest.update(buffer, 0, bytesRead)
+                    sha1Digest.update(buffer, 0, bytesRead)
+                }
+            }   // чтение файла блоками по 8Кб, обновление хэшей
+            checksums[file.name] = [
+                    'MD5': md5Digest.digest().encodeHex().toString(),
+                    'SHA-1': sha1Digest.digest().encodeHex().toString()
+            ]   // сохранение хэшей
+        }
+        // добавляем хэшт в манифест
+        checksums.each { filename, hashes ->
+            manifestContent << "${filename}-MD5: ${hashes.MD5}\n"
+            manifestContent << "${filename}-SHA1: ${hashes.SHA1}\n"
+        }
+
+        manifestFile.text = manifestContent
+    }
+}
+
+tasks.register('doc') {
+    group = 'Documentation'
+    description = 'Собирает проект, добавляет хэши в MANIFEST.MF и генерирует Javadoc'
+    dependsOn generateChecksums, build, packageJavaDoc
+}
+
+tasks.register('scp') {
+    group = 'Deployment'
+    description = 'Deploys via SCP with password auth'
+    dependsOn build
+
+    doLast {
+        ssh.run {
+            session(remotes.server) {
+                put from: "${buildDir}/libs/${project.name}-${project.version}.jar",
+                        into: project.property('deployPath')
+            }
+        }
+
+        println "Kavabanga"
+    }
+}
+
+tasks.register('music') {
+    dependsOn build
+    doLast {
+        def musicFile = file('src/main/resources/static/Basement_Jaxx_-_Wheres_Your_Head_At_57713988.mp3')
+
+        if (System.getProperty('os.name').toLowerCase().contains('windows')) {
+            exec {
+                commandLine 'cmd', '/c', "start ${musicFile.absolutePath}"
+            }
+        } else {
+            exec {
+                commandLine 'xdg-open', musicFile.absolutePath
+            }
+        }
+    }
+}
+
+
+tasks.register('native2ascii') {
+    group = 'Localization'
+    description = 'Convert properties files to Unicode escape sequences'
+
+    doLast {
+        def resourcesDir = file('src/main/resources/locale')
+
+        fileTree(dir: resourcesDir, include: '**/*.properties').each { file ->
+            try {
+                println "Processing: ${file.name}"
+
+                String content = file.getText('UTF-8')
+
+                // конвертация non-ASCII символы в Unicode escapes
+                String converted = content.replaceAll(/[^\x00-\x7F]/) { String match ->
+                    // каждый non-ASCII символ в \\uXXXX
+                    format('\\u%04X', (int) match.charAt(0))
+                }
+
+                // Записываем обратно в ISO-8859-1 (как требует Java)
+                file.write(converted, 'ISO-8859-1')
+
+                println "Successfully converted: ${file.name}"
+
+            } catch (Exception e) {
+                println "Error converting ${file.name}: ${e.message}"
+                e.printStackTrace()
+            }
+        }
+
+        println "Conversion completed!"
+    }
+}
+
+tasks.register('prepareLocalization') {
+    group = 'Build'
+    description = 'Подготовка файлов локализации перед сборкой'
+
+    dependsOn 'native2ascii'
+
+    doLast {
+        println "Localization files are ready for build 🌍"
+    }
+}
+
+tasks.named('processResources') {
+    dependsOn 'prepareLocalization'
+}
+
+tasks.register('xml') {
+    group = 'Validation'
+    description = 'Валидация всех XML файлов в проекте'
+
+    doLast {
+        def xmlFiles = fileTree(dir: projectDir).matching {
+            include '**/*.xml'
+            exclude '**/build/**', '**/.gradle/**', '**/target/**', '**/.idea/**'
+        }
+
+        if (xmlFiles.empty) {
+            println "XML файлы не найдены"
+            return
+        }
+
+        println "Найдено XML файлов: ${xmlFiles.size()}"
+        def errorCount = 0
+
+        xmlFiles.each { xmlFile ->
+            try {
+                validateXmlFile(xmlFile)
+                println "Valid: ${relativePath(xmlFile)}"
+            } catch (Exception e) {
+                errorCount++
+                println "Invalid: ${relativePath(xmlFile)}"
+                println "   Error: ${e.message}"
+            }
+        }
+
+        if (errorCount > 0) {
+            throw new GradleException("Найдено ${errorCount} невалидных XML файлов")
+        } else {
+            println "Все XML файлы валидны!"
+        }
+    }
+}
+
+// вспомогательный метод для валидации
+def static validateXmlFile(File xmlFile) {
+    def factory = SchemaFactory.newInstance(XMLConstants.W3C_XML_SCHEMA_NS_URI)
+    def schema = factory.newSchema() // Без схемы - только well-formed проверка
+
+    println xmlFile.name
+
+    def validator = schema.newValidator()
+    validator.validate(new StreamSource(xmlFile))
+}
+
+// вспомогательный метод для относительного пути
+def relativePath(File file) {
+    return projectDir.toPath().relativize(file.toPath()).toString()
+}
+
+tasks.named('compileJava') {
+    dependsOn 'xml'
+}
+
+tasks.register('diff') {
+    group = 'Version Control'
+    description = 'Проверка изменений: коммит только если нет изменений в важных файлах'
+
+    doLast {
+        if (!file('.git').exists()) {
+            println "Project is not Git repository"
+            return
+        }
+
+        try {
+            def grgit = Grgit.open(currentDir: project.rootDir)
+            def status = grgit.status()
+
+            // получаем все изменения
+            def allChanges = status.staged.allChanges + status.unstaged.allChanges
+
+            if (allChanges.empty) {
+                println "No changes in working copy"
+                return
+            }
+
+            println "Found changes:"
+            allChanges.each { println " - $it" }
+
+            // загружаем список важных файлов
+            def importantFiles = loadImportantFiles()
+
+            // проверяем, есть ли изменения в важных файлах
+            def changesInImportantFiles = allChanges.findAll { change ->
+                isImportantFile(change, importantFiles)
+            }
+
+            if (!changesInImportantFiles.empty) {
+                println "Changes detected in important files - SKIPPING COMMIT:"
+                changesInImportantFiles.each { println "   - $it" }
+                return
+            }
+
+            // если нет изменений в важных файлах - коммитим все
+            println "No changes in important files - committing all changes"
+            allChanges.each { println "   - $it" }
+
+            grgit.add(patterns: allChanges)
+            grgit.commit(message: "Auto-commit: ${new Date()}")
+
+            println "Commit created with ${allChanges.size()} files"
+
+        } catch (Exception e) {
+            println "Error: ${e.message}"
+            e.printStackTrace()
+        }
+    }
+}
+
+// загрузка важных файлов
+def loadImportantFiles() {
+    def importantFile = file('important_files.txt')
+    if (!importantFile.exists()) {
+        println "important_files.txt not found, no important files defined"
+        return []
+    }
+
+    return importantFile.readLines()
+            .findAll { line -> !line.trim().isEmpty() && !line.trim().startsWith('#') }
+            .collect { it.trim() }
+}
+
+// проверка, является ли файл важным
+def static isImportantFile(String changePath, List<String> importantFiles) {
+    if (importantFiles.empty) {
+        return false
+    }
+
+    return importantFiles.any { importantFile ->
+        if (importantFile.endsWith('/')) {
+            changePath.startsWith(importantFile)
+        } else if (importantFile.contains('*')) {
+            changePath.matches(importantFile.replace('*', '.*'))
+        } else {
+            // конкретный файл
+            changePath == importantFile || changePath.endsWith("/$importantFile")
+        }
+    }
+}
+
+tasks.register('env') {
+    group = 'Execution'
+    description = 'Сборка и запуск в альтернативных окружениях'
+
+    dependsOn build
+
+    doLast {
+        def environmentName = findProperty('environ') ?: 'dev'
+        def environmentConfig = loadEnvironmentConfig(environmentName.toString())
+
+        println "Запуск в окружении: $environmentName"
+        checkJavaVersion(environmentConfig.javaVersion)
+        runApplication(environmentConfig.jvmArgs, environmentConfig.programArgs)
+    }
+}
+
+// загрузка конфигурации окружения
+def loadEnvironmentConfig(String envName) {
+    def propsFile = file(envProperties)
+    if (!propsFile.exists()) {
+        throw new GradleException("Файл " + envProperties + " не найден!")
+    }
+
+    def properties = new Properties()
+    propsFile.withInputStream { properties.load(it) }
+
+    def javaVersion = properties.getProperty("${envName}.java.version")
+    def jvmArgs = properties.getProperty("${envName}.jvm.args", "")
+    def programArgs = properties.getProperty("${envName}.program.args", "")
+
+    if (!javaVersion) {
+        throw new GradleException("Окружение '$envName' не найдено в environments.properties")
+    }
+
+    return [
+            javaVersion: javaVersion,
+            jvmArgs: jvmArgs,
+            programArgs: programArgs
+    ]
+}
+
+// проверка версии Java
+def checkJavaVersion(String requiredVersion) {
+    def currentVersion = JavaVersion.current().majorVersion
+    if (currentVersion != requiredVersion) {
+        println "Внимание: Требуется Java $requiredVersion, текущая: $currentVersion"
+        println "Используйте: sdk use java $requiredVersion-tem"
+    } else {
+        println "Версия Java: $currentVersion"
+    }
+}
+
+// запуск приложения
+def runApplication(String jvmArgs, String programArgs) {
+    def jarFile = fileTree(dir: layout.buildDirectory.dir('libs').get().asFile, include: '*.jar').singleFile
+
+    println "   Запуск приложения kavabanga..."
+    println "   JAR path: ${jarFile.absolutePath}"
+    println "   JAR: ${jarFile.name}"
+    println "   JVM args: $jvmArgs"
+    println "   Program args: $programArgs"
+
+    System.out.flush()
+
+    // раздел имущества
+    def jvmArgsList = jvmArgs.split(' ').findAll { it }
+    def programArgsList = programArgs.split(' ').findAll { it }
+
+    // Запуск с перенаправлением вывода в файл
+    exec {
+        commandLine 'java'
+        args jvmArgsList
+        args '-jar', jarFile.absolutePath
+        args programArgsList
+        standardOutput = new FileOutputStream("${buildDir}/app.log")
+        errorOutput = new FileOutputStream("${buildDir}/app-error.log")
+    }
+}
+
+tasks.register('cleanAlt') {
+    group = 'Build'
+    description = 'Очистка альтернативной версии'
+
+    doLast {
+        delete layout.buildDirectory.dir(altSrc)
+        delete layout.buildDirectory.dir(altClasses)
+        delete layout.buildDirectory.dir(altLibs)
+        println "Альтернативная версия очищена"
+    }
+}
+
+clean {
+    dependsOn 'cleanAlt'
+}
+
+def originalJavaSrcDirs = sourceSets.main.java.srcDirs
+def originalResourcesSrcDirs = sourceSets.main.resources.srcDirs
+
+tasks.register('alt') {
+    group = 'Build'
+    description = 'Создание альтернативной версии с переименованными классами и переменными'
+
+    doFirst {
+        println "Создание альтернативной версии..."
+
+        def mappings = loadAltMappings()
+
+        createAlternativeVersion(mappings as Map<String, String>)
+
+        println "Сборка альтернативного JAR с помощью Gradle build..."
+
+        // Временно меняем sourceSets для сборки альтернативной версии
+        // Устанавливаем альтернативные исходники
+        sourceSets.main.java.srcDirs = [layout.buildDirectory.dir(altSrc).get().asFile]
+        sourceSets.main.resources.srcDirs = []
+    }
+
+    dependsOn 'build'
+
+    doLast {
+        def altLibsDir = layout.buildDirectory.dir(altLibs).get().asFile
+        altLibsDir.mkdirs()
+
+        def mainJar = fileTree(dir: layout.buildDirectory.dir('libs').get().asFile, include: '*.jar').singleFile
+        copy {
+            from mainJar
+            into altLibsDir
+            rename { "${project.name}-alt-${project.version}.jar" }
+        }
+
+        println "Альтернативный JAR создан: ${altLibsDir}/${project.name}-alt-${project.version}.jar"
+        // Восстанавливаем оригинальные sourceSets
+        sourceSets.main.java.srcDirs = originalJavaSrcDirs
+        sourceSets.main.resources.srcDirs = originalResourcesSrcDirs
+
+        println "Альтернативная версия создана: ${layout.buildDirectory.dir(altLibs).get().asFile}"
+    }
+}
+
+// загрузка маппингов из файла для alt версии
+def loadAltMappings() {
+    def mappingsFile = file(altMappingFile)
+    if (!mappingsFile.exists()) {
+        throw new GradleException("Файл " + altMappingFile + " не найден!")
+    }
+
+    def properties = new Properties()
+    mappingsFile.withInputStream { properties.load(it) }
+    return properties
+}
+
+def createAlternativeVersion(Map<String, String> mappings) {
+    def srcDir = file(srcDir)
+    def altDir = layout.buildDirectory.dir(altSrc).get().asFile
+
+    delete altDir
+    altDir.mkdirs()
+
+    println "Переименование классов и переменных..."
+
+    // mapping для переименования файлов
+    def fileMappings = [:]
+    mappings.each { original, replacement ->
+        if (!original.endsWith('.package.name') &&
+                !original.contains('.') &&
+                original == original.capitalize()) {
+            fileMappings[original] = replacement
+        }
+    }
+
+    // обработка всех Java файлов
+    fileTree(dir: srcDir, include: '**/*.java').each { sourceFile ->
+        def content = sourceFile.getText('UTF-8')
+        def originalFileName = sourceFile.name.replace('.java', '')
+
+        // Применяем все замены из маппинга
+        mappings.each { original, replacement ->
+            if (original.endsWith('.package.name')) {
+                content = content.replaceAll(original, replacement)
+            } else {
+                content = content.replaceAll(/\b${original}\b/, replacement)
+            }
+        }
+
+        def newFileName = sourceFile.name
+        if (fileMappings[originalFileName]) {
+            newFileName = fileMappings[originalFileName] + '.java'
+        }
+
+        def relativePath = srcDir.toPath().relativize(sourceFile.toPath())
+        def newRelativePath = relativePath.toString()
+
+        // замена в пути если изменилось имя пакета
+        if (mappings['original.package.name'] && mappings['alt.package.name']) {
+            def originalPkg = mappings['original.package.name'].replace('.', '/')
+            def altPkg = mappings['alt.package.name'].replace('.', '/')
+            newRelativePath = newRelativePath.replace(originalPkg, altPkg)
+        }
+
+        // новый путь с новым именем файла
+        def altFile = new File(altDir, newRelativePath.replace(sourceFile.name, newFileName))
+        altFile.parentFile.mkdirs()
+        altFile.write(content, 'UTF-8')
+
+        println "${sourceFile.name} → ${altFile.name}"
+    }
+}
+
+tasks.register('report') {
+    group = 'verification'
+    description = 'Копирует и коммитит JUnit отчеты вне директории build'
+
+    dependsOn test
+
+    doLast {
+        def flagFile = file("${buildDir}/${testFlag}")
+        if (flagFile.exists() && flagFile.text == 'FAILURE') {
+            println "Тесты не прошли"
+            return
+        }
+
+        def sourceReportDir = file(sourceReportDir)
+        def targetReportDir = file("${projectDir}/${targetReportDir}")
+
+        // Очищаем целевую директорию перед копированием
+        delete targetReportDir
+        targetReportDir.mkdirs()
+
+        // Копируем XML файлы
+        copy {
+            from sourceReportDir
+            into targetReportDir
+            include '**/*.xml'
+        }
+
+        // Проверяем, что файлы скопировались
+        def copiedFiles = fileTree(dir: targetReportDir, includes: ['**/*.xml'])
+        if (copiedFiles.isEmpty()) {
+            println "Нет XML файлов для коммита"
+            return
+        }
+
+        try {
+            copiedFiles.each { file ->
+                exec {
+                    commandLine 'git', 'add', file.absolutePath
+                    ignoreExitValue false
+                }
+            }
+
+            def commitMessage = "Add test reports - ${new Date().format('yyyy-MM-dd HH:mm')}"
+            exec {
+                commandLine 'git', 'commit', '-m', commitMessage
+                ignoreExitValue false
+            }
+
+            println "Отчеты успешно сохранены и закоммичены: ${copiedFiles.size()} файлов"
+
+        } catch (Exception e) {
+            println "Ошибка при работе с Git: ${e.message}"
+            // Удаляем временную директорию при ошибке
+            delete targetReportDir
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.register('team') {
+    group = 'build'
+    description = 'Собирает 4 предыдущие ревизии и упаковывает их JAR-файлы в ZIP'
+
+    doLast {
+        // Текущий HEAD
+        def headOut = new ByteArrayOutputStream()
+        exec {
+            commandLine 'git', 'rev-parse', 'HEAD'
+            standardOutput = headOut
+        }
+        def originalRef = headOut.toString().trim()
+        println "HEAD now: $originalRef"
+
+        // 4 последних коммита
+        def commitsOut = new ByteArrayOutputStream()
+        exec {
+            commandLine 'git', 'rev-list', '--max-count=4', 'HEAD'
+            standardOutput = commitsOut
+        }
+        def commits = commitsOut.toString().trim().readLines()
+        println "Commits: $commits"
+
+        def tmpRoot = file("$buildDir/team-clones")
+        def outputDir = file("$buildDir/team-jars")
+        tmpRoot.deleteDir()
+        tmpRoot.mkdirs()
+        outputDir.deleteDir()
+        outputDir.mkdirs()
+
+        commits.each { hash ->
+            println "\n=== Processing commit: ${hash.take(7)} ==="
+
+            def cloneDir = new File(tmpRoot, hash.take(7))
+
+            try {
+                exec {
+                    commandLine 'git', 'clone', projectDir.absolutePath, cloneDir.absolutePath
+                }
+
+                exec {
+                    workingDir cloneDir
+                    commandLine 'git', 'checkout', hash
+                }
+
+                def filesInClone = cloneDir.listFiles()
+                println "Files in clone: ${filesInClone?.size() ?: 'none'}"
+
+                // Используем системный gradle вместо wrapper
+                println "Building project with system gradle..."
+
+                // Проверка, есть ли build.gradle
+                def buildFile = new File(cloneDir, "build.gradle")
+                if (!buildFile.exists()) {
+                    println "build.gradle not found, skipping"
+                    return
+                }
+
+                // Сборка проекта с помощью системного gradle
+                def buildResult = exec {
+                    workingDir cloneDir
+                    ignoreExitValue = true
+                    commandLine 'gradle', 'clean', 'build', '--no-daemon', '--console=plain'
+                }
+
+                if (buildResult.exitValue == 0) {
+                    def jarDir = new File(cloneDir, "build/libs")
+                    if (jarDir.exists() && jarDir.listFiles()?.any { it.name.endsWith(".jar") }) {
+                        jarDir.listFiles().findAll { it.name.endsWith(".jar") && !it.name.contains('-plain') }.each { jar ->
+                            copy {
+                                from jar
+                                into outputDir
+                                rename { "${hash.take(7)}-$it" }
+                            }
+                            println "Скопирован: ${jar.name}"
+                        }
+                    } else {
+                        println "JAR not found in $hash"
+                        if (jarDir.exists()) {
+                            println "Build/libs contents:"
+                            jarDir.listFiles()?.each { println "  - ${it.name}" }
+                        } else {
+                            println "  build/libs directory doesn't exist"
+                        }
+                    }
+                } else {
+                    println "Build failed for commit $hash (exit code: ${buildResult.exitValue})"
+
+                    try {
+                        println "Trying to copy gradle files from current project..."
+
+                        copy {
+                            from "${projectDir}/gradle"
+                            into "${cloneDir}/gradle"
+                        }
+
+                        copy {
+                            from "${projectDir}/gradlew"
+                            from "${projectDir}/gradlew.bat"
+                            into cloneDir
+                        }
+
+                        // Снова с wrapper
+                        println "Trying build with wrapper..."
+                        def wrapperResult = exec {
+                            workingDir cloneDir
+                            ignoreExitValue = true
+                            if (System.getProperty('os.name').toLowerCase().contains('windows')) {
+                                commandLine 'cmd', '/c', 'gradlew.bat', 'clean', 'build', '--no-daemon', '--console=plain'
+                            } else {
+                                commandLine './gradlew', 'clean', 'build', '--no-daemon', '--console=plain'
+                            }
+                        }
+
+                        if (wrapperResult.exitValue == 0) {
+                            def jarDir = new File(cloneDir, "build/libs")
+                            if (jarDir.exists()) {
+                                jarDir.listFiles().findAll { it.name.endsWith(".jar") }.each { jar ->
+                                    copy {
+                                        from jar
+                                        into outputDir
+                                        rename { "${hash.take(7)}-$it" }
+                                    }
+                                    println "Скопирован (wrapper): ${jar.name}"
+                                }
+                            }
+                        }
+                    } catch (Exception e) {
+                        println "Alternative approach also failed: ${e.message}"
+                    }
+                }
+
+            } catch (Exception e) {
+                println "Error processing commit $hash: ${e.message}"
+            } finally {
+                try {
+                    cloneDir.deleteDir()
+                } catch (Exception e) {
+                    println "Could not delete ${cloneDir.absolutePath}"
+                }
+            }
+        }
+
+        // ZIP
+        def zipFile = file("$buildDir/team-jars/team_builds.zip")
+        def files = outputDir.listFiles().findAll { it.isFile() }
+
+        if (files) {
+            def zipOutputStream = new java.util.zip.ZipOutputStream(new FileOutputStream(zipFile))
+            try {
+                files.each { file ->
+                    def zipEntry = new java.util.zip.ZipEntry(file.name)
+                    zipOutputStream.putNextEntry(zipEntry)
+
+                    def inputStream = new FileInputStream(file)
+                    try {
+                        def buffer = new byte[1024]
+                        def length = inputStream.read(buffer)
+                        while (length > 0) {
+                            zipOutputStream.write(buffer, 0, length)
+                            length = inputStream.read(buffer)
+                        }
+                    } finally {
+                        inputStream.close()
+                    }
+
+                    zipOutputStream.closeEntry()
+                }
+                println "\nZIP created: $zipFile (${files.size()} files)"
+                files.each { println "  - ${it.name}" }
+            } finally {
+                zipOutputStream.close()
+            }
+        } else {
+            println "\nNo files to zip!"
+        }
+    }
+}
+
+

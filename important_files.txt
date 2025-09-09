@@ -1,0 +1,8 @@
+src/main/java/com/electropaskyda/web5/Web5Application.java
+src/main/resources/application.properties
+build.gradle
+settings.gradle
+
+# Критичные конфиги
+src/main/java/com/electropaskyda/web5/MessageConfig.java
+src/main/java/com/electropaskyda/web5/CorsConfig.java
